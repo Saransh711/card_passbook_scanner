@@ -106,6 +106,8 @@ abstract final class AppStrings {
       'The image looks too blurry or has no readable text. Hold steady, add light, and try again.';
   static const String cardScannerErrorParse =
       'Could not recognise card details from the text. Retake with the full front of the card visible.';
+  static const String cardScannerInvalidTryAgain =
+      'Invalid scan. Please try again with a clear photo of the front of your card.';
   static const String cardScannerErrorInvalidCardNumber =
       'The card number does not look valid. Check for misread digits and try again.';
   static const String cardScannerErrorCardExpired =
@@ -187,6 +189,8 @@ abstract final class AppStrings {
       'Could not read text from the image. Try better lighting and a steady shot.';
   static const String passbookScannerErrorParse =
       'Could not recognise bank details from the text. Retake with the account block clearly visible.';
+  static const String passbookScannerInvalidTryAgain =
+      'Invalid scan. Please try again with a clear photo of your passbook account page.';
   static const String passbookScannerErrorInvalidIfsc =
       'The IFSC code does not look valid. Check for misread characters and try again.';
   static const String passbookScannerErrorInvalidAccountNumber =

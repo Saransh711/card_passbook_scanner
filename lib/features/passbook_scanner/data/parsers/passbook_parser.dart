@@ -1,6 +1,8 @@
 // lib/features/passbook_scanner/data/parsers/passbook_parser.dart
 // data layer
 
+import 'package:scanner/core/constants/app_strings.dart';
+import 'package:scanner/core/error/exceptions.dart';
 import 'package:scanner/features/card_scanner/data/parsers/luhn_validator.dart';
 import 'package:scanner/features/passbook_scanner/data/parsers/passbook_bank_profiles.dart';
 import 'package:scanner/features/passbook_scanner/domain/entities/bank_details.dart';
@@ -379,40 +381,143 @@ List<String> _extractAllIfsc(String digitNormalised, String letterNormalised) {
   return found.toList();
 }
 
-String? _pickBestIfsc(
+int _scoreIfscCandidate(String code, String letterNormalised) {
+  var score = 0;
+  final idx = letterNormalised.indexOf(code);
+  if (idx >= 0) {
+    final start = idx > 40 ? idx - 40 : 0;
+    final end = idx + code.length + 40 > letterNormalised.length
+        ? letterNormalised.length
+        : idx + code.length + 40;
+    final ctx = letterNormalised.substring(start, end);
+    if (_kIfscContextPatterns.any((re) => re.hasMatch(ctx))) {
+      score += 50;
+    }
+  }
+  if (kIfscBankCodeToName.containsKey(code.substring(0, 4))) {
+    score += 20;
+  }
+  return score;
+}
+
+/// Selected IFSC and confidence score (`-1` when no candidate).
+({String? ifsc, int score}) _pickBestIfscWithScore(
   List<String> candidates,
   String letterNormalised,
 ) {
   if (candidates.isEmpty) {
-    return null;
+    return (ifsc: null, score: -1);
   }
   if (candidates.length == 1) {
-    return candidates.first;
+    final code = candidates.first;
+    return (ifsc: code, score: _scoreIfscCandidate(code, letterNormalised));
   }
-  var best = candidates.first;
+  String? best;
   var bestScore = -1;
   for (final code in candidates) {
-    var score = 0;
-    final idx = letterNormalised.indexOf(code);
-    if (idx >= 0) {
-      final start = idx > 40 ? idx - 40 : 0;
-      final end = idx + code.length + 40 > letterNormalised.length
-          ? letterNormalised.length
-          : idx + code.length + 40;
-      final ctx = letterNormalised.substring(start, end);
-      if (_kIfscContextPatterns.any((re) => re.hasMatch(ctx))) {
-        score += 50;
-      }
-    }
-    if (kIfscBankCodeToName.containsKey(code.substring(0, 4))) {
-      score += 20;
-    }
+    final score = _scoreIfscCandidate(code, letterNormalised);
     if (score > bestScore) {
       bestScore = score;
       best = code;
     }
   }
-  return best;
+  return (ifsc: best, score: bestScore);
+}
+
+bool _isValidIfscFormat(String ifsc) =>
+    ifsc.length == 11 && _kIfscPattern.hasMatch(ifsc);
+
+bool _textHasPassbookFieldLabels(String raw, String upper) {
+  if (_lineHasAccountKeyword(raw, upper)) {
+    return true;
+  }
+  return _kIfscContextPatterns.any(
+    (re) => re.hasMatch(raw) || re.hasMatch(upper),
+  );
+}
+
+bool _rawContainsPassbookProductCue(String upper) {
+  const keywords = [
+    'PASSBOOK',
+    'SAVINGS',
+    'CURRENT ACCOUNT',
+    'SB ACCOUNT',
+    'SAVING ACCOUNT',
+    'BANK PASSBOOK',
+  ];
+  for (final kw in keywords) {
+    if (upper.contains(kw)) {
+      return true;
+    }
+  }
+  final lower = upper.toLowerCase();
+  for (final phrase in kPassbookBankPhraseToName.keys) {
+    if (lower.contains(phrase)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _looksLikePassbookScan({
+  required String ifsc,
+  required int ifscScore,
+  required String account,
+  required bool accountFromKeyword,
+  required String? bankName,
+  required String rawText,
+  required String letterNorm,
+}) {
+  if (accountFromKeyword) {
+    return true;
+  }
+  if (bankName != null && _textHasPassbookFieldLabels(rawText, letterNorm)) {
+    return true;
+  }
+  if (bankName != null && _rawContainsPassbookProductCue(letterNorm)) {
+    return true;
+  }
+  if (ifscScore >= 50 && _textHasPassbookFieldLabels(rawText, letterNorm)) {
+    return true;
+  }
+  if (ifscScore >= 50 &&
+      kIfscBankCodeToName.containsKey(ifsc.substring(0, 4)) &&
+      _rawContainsPassbookProductCue(letterNorm)) {
+    return true;
+  }
+  return false;
+}
+
+void _validatePassbookScan({
+  required String rawText,
+  required String? ifsc,
+  required int ifscScore,
+  required String? account,
+  required bool accountFromKeyword,
+  required String? bankName,
+  required String letterNorm,
+}) {
+  if (rawText.trim().isEmpty) {
+    throw const ParseException(AppStrings.passbookScannerInvalidTryAgain);
+  }
+  if (ifsc == null || !_isValidIfscFormat(ifsc)) {
+    throw const ParseException(AppStrings.passbookScannerErrorMissingIfsc);
+  }
+  final trimmedAccount = account?.trim();
+  if (trimmedAccount == null || trimmedAccount.isEmpty) {
+    throw const ParseException(AppStrings.passbookScannerErrorMissingAccountNumber);
+  }
+  if (!_looksLikePassbookScan(
+    ifsc: ifsc,
+    ifscScore: ifscScore,
+    account: trimmedAccount,
+    accountFromKeyword: accountFromKeyword,
+    bankName: bankName,
+    rawText: rawText,
+    letterNorm: letterNorm,
+  )) {
+    throw const ParseException(AppStrings.passbookScannerInvalidTryAgain);
+  }
 }
 
 String? _inferBankNameFromText(String letterNormalised, String? ifsc) {
@@ -519,10 +624,6 @@ String? _extractHolderName(
 }
 
 BankDetails _parsePassbook(String rawText) {
-  if (rawText.trim().isEmpty) {
-    return BankDetails.empty();
-  }
-
   final letterNorm = _normaliseOcrLetters(rawText);
   final digitNorm = _normaliseOcrForDigits(rawText);
   final linesRaw = rawText.split(RegExp(r'\r?\n'));
@@ -530,7 +631,8 @@ BankDetails _parsePassbook(String rawText) {
   final linesDigits = linesRaw.map(_normaliseOcrForDigits).toList();
 
   final ifscCandidates = _extractAllIfsc(digitNorm, letterNorm);
-  final ifsc = _pickBestIfsc(ifscCandidates, letterNorm);
+  final ifscSelection = _pickBestIfscWithScore(ifscCandidates, letterNorm);
+  final ifsc = ifscSelection.ifsc;
   final bankName = _inferBankNameFromText(letterNorm, ifsc);
 
   final reservedDigitStrings = _reservedDigitsFromLabelledLines(
@@ -541,13 +643,25 @@ BankDetails _parsePassbook(String rawText) {
     reservedDigitStrings.add(_flattenDigits(ifsc));
   }
 
-  var account = _accountFromKeywordLines(
+  final accountFromKeywords = _accountFromKeywordLines(
     linesRaw,
     linesDigits,
     ifsc,
     reservedDigitStrings,
   );
-  account ??= _accountFromFallback(digitNorm, ifsc, reservedDigitStrings);
+  final accountFromKeyword = accountFromKeywords != null;
+  final account = accountFromKeywords ??
+      _accountFromFallback(digitNorm, ifsc, reservedDigitStrings);
+
+  _validatePassbookScan(
+    rawText: rawText,
+    ifsc: ifsc,
+    ifscScore: ifscSelection.score,
+    account: account,
+    accountFromKeyword: accountFromKeyword,
+    bankName: bankName,
+    letterNorm: letterNorm,
+  );
 
   final holder = _extractHolderName(linesRaw, linesLetters);
 

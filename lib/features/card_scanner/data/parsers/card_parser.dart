@@ -1,6 +1,8 @@
 // lib/features/card_scanner/data/parsers/card_parser.dart
 // data layer
 
+import 'package:scanner/core/constants/app_strings.dart';
+import 'package:scanner/core/error/exceptions.dart';
 import 'package:scanner/features/card_scanner/data/parsers/card_bank_profiles.dart';
 import 'package:scanner/features/card_scanner/data/parsers/luhn_validator.dart';
 import 'package:scanner/features/card_scanner/domain/entities/card_details.dart';
@@ -320,7 +322,11 @@ int _scorePanCandidate(String pan, String rawUpper) {
   return score;
 }
 
-String? _selectBestPan(List<String> candidates, String rawUpper) {
+/// Selected PAN and its confidence score (`-1` when no Luhn-valid candidate).
+({String? pan, int score}) _selectBestPanWithScore(
+  List<String> candidates,
+  String rawUpper,
+) {
   String? best;
   var bestScore = -1;
   for (final c in candidates) {
@@ -330,7 +336,94 @@ String? _selectBestPan(List<String> candidates, String rawUpper) {
       best = c;
     }
   }
-  return best;
+  return (pan: best, score: bestScore);
+}
+
+bool _rawContainsCardExpiryCue(String rawUpper) {
+  return rawUpper.contains('VALID THRU') ||
+      rawUpper.contains('VALID  THRU') ||
+      (rawUpper.contains('VALID') && rawUpper.contains('THRU'));
+}
+
+bool _rawContainsCardProductCue(String rawUpper) {
+  const keywords = [
+    'VISA',
+    'MASTERCARD',
+    'MASTER CARD',
+    'RUPAY',
+    'AMEX',
+    'AMERICAN EXPRESS',
+    'DEBIT',
+    'CREDIT',
+    'PLATINUM',
+    'SIGNATURE',
+  ];
+  for (final kw in keywords) {
+    if (rawUpper.contains(kw)) {
+      return true;
+    }
+  }
+  if (rawUpper.contains('CARD') &&
+      (rawUpper.contains('DEBIT') || rawUpper.contains('CREDIT'))) {
+    return true;
+  }
+  final lower = rawUpper.toLowerCase();
+  for (final phrase in kIndianCardBankPhraseToName.keys) {
+    if (lower.contains(phrase)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _looksLikeCardScan({
+  required String pan,
+  required int panScore,
+  required String? expiryDate,
+  required CardType cardType,
+  required String rawUpper,
+}) {
+  if (expiryDate == null) {
+    return false;
+  }
+  if (cardType != CardType.unknown) {
+    return true;
+  }
+  if (_rawContainsCardExpiryCue(rawUpper)) {
+    return true;
+  }
+  if (_rawContainsCardProductCue(rawUpper)) {
+    return true;
+  }
+  // Strong embossing match: Luhn + length bonus + BIN hint, not a bare digit run.
+  if (panScore > 140) {
+    return true;
+  }
+  return false;
+}
+
+void _validateCardScan({
+  required String? pan,
+  required int panScore,
+  required String? expiryDate,
+  required CardType cardType,
+  required String rawUpper,
+}) {
+  if (pan == null || !isValidCard(pan)) {
+    throw const ParseException(AppStrings.cardScannerErrorMissingCardNumber);
+  }
+  if (expiryDate == null) {
+    throw const ParseException(AppStrings.cardScannerErrorMissingExpiry);
+  }
+  if (!_looksLikeCardScan(
+    pan: pan,
+    panScore: panScore,
+    expiryDate: expiryDate,
+    cardType: cardType,
+    rawUpper: rawUpper,
+  )) {
+    throw const ParseException(AppStrings.cardScannerInvalidTryAgain);
+  }
 }
 
 int _fullYearFromTwoDigits(int yy, DateTime now) {
@@ -550,25 +643,35 @@ final class CardParser {
 }
 
 CardDetails _parseCard(String rawText) {
+  if (rawText.trim().isEmpty) {
+    throw const ParseException(AppStrings.cardScannerInvalidTryAgain);
+  }
+
   final now = DateTime.now();
   final normalised = _normaliseOcr(rawText);
   final rawUpper = rawText.toUpperCase();
 
   final panCandidates = _collectPanCandidates(normalised);
-  final selectedPan = _selectBestPan(panCandidates, rawUpper);
-
-  final maskedNumber = selectedPan != null
-      ? _maskedFromPan(selectedPan)
-      : CardDetails.empty().maskedNumber;
-  final rawNumber = selectedPan;
+  final panSelection = _selectBestPanWithScore(panCandidates, rawUpper);
+  final selectedPan = panSelection.pan;
 
   final expiryDate = _pickExpiry(rawText, normalised, now);
-  final cardHolderName = _extractCardHolderName(rawText, normalised);
   final cardType = _resolveCardType(selectedPan, rawText);
+
+  _validateCardScan(
+    pan: selectedPan,
+    panScore: panSelection.score,
+    expiryDate: expiryDate,
+    cardType: cardType,
+    rawUpper: rawUpper,
+  );
+
+  final maskedNumber = _maskedFromPan(selectedPan!);
+  final cardHolderName = _extractCardHolderName(rawText, normalised);
 
   return CardDetails(
     maskedNumber: maskedNumber,
-    rawNumber: rawNumber,
+    rawNumber: selectedPan,
     expiryDate: expiryDate,
     cardHolderName: cardHolderName,
     cardType: cardType,
